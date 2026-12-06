@@ -142,17 +142,67 @@ async function action(vu, path, actionId, fields, cookie) {
 const SEED_CARDS = ["pokemon:base1-4", "pokemon:base1-58", "pokemon:sv03-125", "pokemon:sv03-223", "pokemon:sv04pt5-54", "pokemon:swsh45-SV107", "onepiece:OP01-001", "onepiece:OP01-120", "onepiece:OP05-119", "onepiece:OP02-120"];
 const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
 
+/**
+ * Real data has other ids/nicknames than the seed, so /listings/[id], /u/[nickname] and /cards/[id] would 404 on the
+ * live worker. Reads the public list pages once at start and collects links; the caller fails the live run when nothing is found.
+ */
+async function discoverPublicTargets() {
+  const found = { listings: new Set(), users: new Set(), cards: new Set() };
+  for (const path of ["/listings", "/cards", "/"]) {
+    try {
+      const res = await fetch(base + path, { redirect: "follow", signal: AbortSignal.timeout(10_000) });
+      if (!res.ok) continue;
+      const html = await res.text();
+      for (const m of html.matchAll(/href="\/listings\/([^"\/?#]+)"/g)) if (m[1] !== "new") found.listings.add(decodeURIComponent(m[1]));
+      for (const m of html.matchAll(/href="\/u\/([^"\/?#]+)"/g)) found.users.add(decodeURIComponent(m[1]));
+      for (const m of html.matchAll(/href="\/cards\/([^"\/?#]+)"/g)) found.cards.add(decodeURIComponent(m[1]));
+    } catch {
+      /* keep going with whatever the other pages give */
+    }
+  }
+  // Nicknames usually appear only on listing detail pages: read a few of them too.
+  for (const id of [...found.listings].slice(0, 5)) {
+    try {
+      const res = await fetch(`${base}/listings/${encodeURIComponent(id)}`, { redirect: "follow", signal: AbortSignal.timeout(10_000) });
+      if (!res.ok) continue;
+      for (const m of (await res.text()).matchAll(/href="\/u\/([^"\/?#]+)"/g)) found.users.add(decodeURIComponent(m[1]));
+    } catch {
+      /* ignore */
+    }
+  }
+  return { listings: [...found.listings].slice(0, 20), users: [...found.users].slice(0, 20), cards: [...found.cards].slice(0, 20) };
+}
+
 async function buildScenarios() {
+  const SEED_LISTINGS = ["l_1", "l_2", "l_3", "l_4", "l_5", "l_6"];
+  const SEED_USERS = ["alon_graded", "yoav_collects", "noa_op"];
+  let listingIds = SEED_LISTINGS;
+  let userNames = SEED_USERS;
+  let cardIds = SEED_CARDS;
+  // Live: seed ids/nicknames do not exist on the deployed worker, so only real discovered values are used. Nothing found = fail
+  // clearly (a 404 is never counted as success for /listings/[id], /u/[nickname] or /cards/[id]).
+  if (profile === "live") {
+    const d = await discoverPublicTargets();
+    console.log(`discovered ${d.listings.length} listings, ${d.users.length} users, ${d.cards.length} cards from ${base}`);
+    const missing = Object.entries(d).filter(([, v]) => !v.length).map(([k]) => k);
+    if (missing.length) {
+      console.error(`FAIL: live discovery found no ${missing.join(", ")} on ${base} (public /listings, /cards, / and listing pages). Refusing to fall back to seed ids.`);
+      process.exit(1);
+    }
+    listingIds = d.listings;
+    userNames = d.users;
+    cardIds = d.cards;
+  }
   const publicReads = [
     { name: "GET /", weight: 20, run: (vu) => get(vu, "/") },
     { name: "GET /cards", weight: 12, run: (vu) => get(vu, "/cards") },
     { name: "GET /cards?q=charizard", weight: 8, run: (vu) => get(vu, "/cards?q=charizard") },
     { name: "GET /cards?game=onepiece", weight: 5, run: (vu) => get(vu, "/cards?game=onepiece") },
-    { name: "GET /cards/[id]", weight: 8, run: (vu) => get(vu, `/cards/${encodeURIComponent(pick(SEED_CARDS))}`) },
+    { name: "GET /cards/[id]", weight: 8, run: (vu) => get(vu, `/cards/${encodeURIComponent(pick(cardIds))}`) },
     { name: "GET /listings", weight: 15, run: (vu) => get(vu, "/listings") },
     { name: "GET /listings?filters", weight: 5, run: (vu) => get(vu, `/listings?game=pokemon&region=${encodeURIComponent("מרכז")}&max=5000`) },
-    { name: "GET /listings/[id]", weight: 12, run: (vu) => get(vu, `/listings/${pick(["l_1", "l_2", "l_3", "l_4", "l_5", "l_6"])}`) },
-    { name: "GET /u/[nickname]", weight: 6, run: (vu) => get(vu, `/u/${pick(["alon_graded", "yoav_collects", "noa_op"])}`) },
+    { name: "GET /listings/[id]", weight: 12, run: (vu) => get(vu, `/listings/${encodeURIComponent(pick(listingIds))}`) },
+    { name: "GET /u/[nickname]", weight: 6, run: (vu) => get(vu, `/u/${encodeURIComponent(pick(userNames))}`) },
     { name: "GET /terms", weight: 2, run: (vu) => get(vu, "/terms") },
     // 401 when signed out; 404 is accepted on the live worker while it still runs a build from before this route existed.
     { name: "GET /api/realtime/token (signed out -> 401)", weight: 2, run: (vu) => get(vu, "/api/realtime/token", { expect: profile === "live" ? [401, 404] : [401] }) },
